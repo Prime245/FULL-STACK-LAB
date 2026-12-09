@@ -1,0 +1,17 @@
+{
+  "name": "campusflow-lab5",
+  "version": "1.0.0",
+  "description": "Lab 5: Hands on Practice on Advanced JavaScript — CampusFlow Academic System (Pure Node.js, No DOM, No External Packages)",
+  "type": "module",
+  "scripts": {
+    "start": "node runAll.js",
+    "task1": "node task1_admissionEngine.js",
+    "task2": "node task2_academicPerformance.js",
+    "task3": "node task3_safeProfileUpdate.js",
+    "task4": "node task4_userHierarchy.js",
+    "task5": "node task5_modularTranscript/main.js",
+    "task6": "node task6_callbackRegistration.js",
+    "task7": "node task7_promiseRegistration.js",
+    "task8": "node task8_concurrentAggregator.js"
+  }
+}

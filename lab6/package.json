@@ -1,0 +1,11 @@
+{
+  "name": "fullstack-lab6-async-promises",
+  "version": "1.0.0",
+  "description": "Lab 6: Async Dummy API Fetch and Promise.all Validation Wrapper",
+  "type": "module",
+  "scripts": {
+    "start": "node index.js",
+    "task1": "node task1.js",
+    "task2": "node task2.js"
+  }
+}
