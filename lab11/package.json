@@ -1,0 +1,15 @@
+{
+  "name": "shopnest-lab11-react-fullstack",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lab 11 — ShopNest React Component Architecture & State Management + NestJS & Neon PostgreSQL",
+  "scripts": {
+    "install:all": "npm --prefix backend install && npm --prefix frontend install",
+    "build:frontend": "npm --prefix frontend run build",
+    "build:backend": "npm --prefix backend run build",
+    "build": "npm run build:frontend && npm run build:backend",
+    "dev:frontend": "npm --prefix frontend run dev",
+    "dev:backend": "npm --prefix backend run start:dev",
+    "start": "npm --prefix backend run start"
+  }
+}
