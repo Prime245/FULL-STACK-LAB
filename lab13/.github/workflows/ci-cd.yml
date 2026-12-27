@@ -1,0 +1,207 @@
+# Reference copy of the repository root workflow (.github/workflows/lab13-ci-cd.yml)
+# GitHub Actions executes workflows from the repository root .github/workflows/ directory.
+name: Lab 13 — ShopNest Docker CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lab13/**'
+      - '.github/workflows/lab13-ci-cd.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'lab13/**'
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  BACKEND_IMAGE: ${{ github.repository_owner }}/shopnest-backend
+  FRONTEND_IMAGE: ${{ github.repository_owner }}/shopnest-frontend
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+jobs:
+  backend-ci:
+    name: Backend Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lab13/backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: lab13/backend/package-lock.json
+      - run: npm ci
+      - run: npx tsc --noEmit
+      - run: npm run build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: backend-dist
+          path: lab13/backend/dist
+          retention-days: 1
+
+  frontend-ci:
+    name: Frontend Vite Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lab13/frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: lab13/frontend/package-lock.json
+      - run: npm ci
+      - run: npx vite build --outDir dist
+      - run: test -f dist/index.html
+
+  integration-test:
+    name: API + PostgreSQL Integration Test
+    runs-on: ubuntu-latest
+    needs: [backend-ci, frontend-ci]
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: shopnest
+          POSTGRES_PASSWORD: shopnest_ci_password
+          POSTGRES_DB: neondb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U shopnest -d neondb"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: lab13/backend/package-lock.json
+      - working-directory: lab13/backend
+        run: npm ci --omit=dev
+      - uses: actions/download-artifact@v4
+        with:
+          name: backend-dist
+          path: lab13/backend/dist
+      - working-directory: lab13/backend
+        env:
+          PORT: 3000
+          DATABASE_URL: postgresql://shopnest:shopnest_ci_password@localhost:5432/neondb
+          JWT_SECRET: ci-integration-test-jwt-secret
+          FRONTEND_ORIGIN: http://localhost:8080
+        run: |
+          node dist/main.js &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3000/api/health; then break; fi
+            sleep 2
+          done
+          curl -fsS http://127.0.0.1:3000/api/health | grep -q '"status":"connected"'
+          curl -fsS http://127.0.0.1:3000/api/products | grep -q 'Wireless Headphones'
+
+  docker-build-and-push:
+    name: Docker Build & Push (GHCR)
+    runs-on: ubuntu-latest
+    needs: [integration-test]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+      - id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./lab13/backend
+          file: ./lab13/backend/Dockerfile
+          push: true
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - uses: docker/build-push-action@v6
+        with:
+          context: ./lab13/frontend
+          file: ./lab13/frontend/Dockerfile
+          push: true
+          build-args: VITE_API_BASE=/api
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  security-scan:
+    name: Trivy Image Security Scan
+    runs-on: ubuntu-latest
+    needs: [docker-build-and-push]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:latest
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+      - uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}:latest
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+  deploy:
+    name: Deploy to Production Server
+    runs-on: ubuntu-latest
+    needs: [security-scan]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    environment:
+      name: production
+    steps:
+      - if: ${{ secrets.DEPLOY_HOST != '' && secrets.DEPLOY_USER != '' && secrets.DEPLOY_SSH_KEY != '' }}
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            cd ~/shopnest/lab13
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+            docker compose pull
+            docker compose up -d --remove-orphans
+            docker image prune -f
+      - if: ${{ secrets.DEPLOY_HOST == '' }}
+        run: echo "Images published to GHCR; set DEPLOY_HOST, DEPLOY_USER, and DEPLOY_SSH_KEY to enable SSH rollout."

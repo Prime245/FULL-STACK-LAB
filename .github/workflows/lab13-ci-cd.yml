@@ -1,0 +1,304 @@
+name: Lab 13 — ShopNest Docker CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'lab13/**'
+      - '.github/workflows/lab13-ci-cd.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'lab13/**'
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  BACKEND_IMAGE: ${{ github.repository_owner }}/shopnest-backend
+  FRONTEND_IMAGE: ${{ github.repository_owner }}/shopnest-frontend
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+jobs:
+  # ─────────────────────────────────────────────────────────────
+  # Stage 1A: Backend Typecheck & Build
+  # ─────────────────────────────────────────────────────────────
+  backend-ci:
+    name: Backend Typecheck & Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lab13/backend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: lab13/backend/package-lock.json
+
+      - name: Install backend dependencies
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Build NestJS application
+        run: npm run build
+
+      - name: Upload backend dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-dist
+          path: lab13/backend/dist
+          retention-days: 1
+
+  # ─────────────────────────────────────────────────────────────
+  # Stage 1B: Frontend Vite Build
+  # ─────────────────────────────────────────────────────────────
+  frontend-ci:
+    name: Frontend Vite Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: lab13/frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: lab13/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build React + Vite production bundle
+        run: npx vite build --outDir dist
+
+      - name: Verify bundle output
+        run: test -f dist/index.html
+
+  # ─────────────────────────────────────────────────────────────
+  # Stage 2: Integration Test (NestJS + PostgreSQL Container)
+  # ─────────────────────────────────────────────────────────────
+  integration-test:
+    name: API + PostgreSQL Integration Test
+    runs-on: ubuntu-latest
+    needs: [backend-ci, frontend-ci]
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: shopnest
+          POSTGRES_PASSWORD: shopnest_ci_password
+          POSTGRES_DB: neondb
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U shopnest -d neondb"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: lab13/backend/package-lock.json
+
+      - name: Install production dependencies
+        working-directory: lab13/backend
+        run: npm ci --omit=dev
+
+      - name: Download backend dist artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: backend-dist
+          path: lab13/backend/dist
+
+      - name: Start NestJS API & verify live endpoints
+        working-directory: lab13/backend
+        env:
+          PORT: 3000
+          DATABASE_URL: postgresql://shopnest:shopnest_ci_password@localhost:5432/neondb
+          JWT_SECRET: ci-integration-test-jwt-secret
+          FRONTEND_ORIGIN: http://localhost:8080
+        run: |
+          node dist/main.js &
+          SERVER_PID=$!
+          trap "kill $SERVER_PID || true" EXIT
+
+          echo "Waiting for /api/health..."
+          for i in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:3000/api/health; then
+              echo ""
+              echo "Backend is healthy!"
+              break
+            fi
+            sleep 2
+          done
+
+          curl -fsS http://127.0.0.1:3000/api/health | grep -q '"status":"connected"'
+          curl -fsS http://127.0.0.1:3000/api/health/endpoints | grep -q '/api/products'
+          curl -fsS http://127.0.0.1:3000/api/products | grep -q 'Wireless Headphones'
+          curl -fsS http://127.0.0.1:3000/api/reviews | grep -q 'Ali Khan'
+
+          SIGNUP_RES=$(curl -fsS -X POST http://127.0.0.1:3000/api/auth/signup \
+            -H "Content-Type: application/json" \
+            -d '{"name":"CI Tester","email":"ci@shopnest.test","password":"password123"}')
+          echo "$SIGNUP_RES" | grep -q '"token"'
+          echo "Integration tests passed!"
+
+  # ─────────────────────────────────────────────────────────────
+  # Stage 3: Build & Push Docker Images to GHCR
+  # ─────────────────────────────────────────────────────────────
+  docker-build-and-push:
+    name: Docker Build & Push (GHCR)
+    runs-on: ubuntu-latest
+    needs: [integration-test]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (backend)
+        id: meta-backend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Extract Docker metadata (frontend)
+        id: meta-frontend
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}
+          tags: |
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build & push Backend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./lab13/backend
+          file: ./lab13/backend/Dockerfile
+          push: true
+          tags: ${{ steps.meta-backend.outputs.tags }}
+          labels: ${{ steps.meta-backend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Build & push Frontend Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./lab13/frontend
+          file: ./lab13/frontend/Dockerfile
+          push: true
+          build-args: |
+            VITE_API_BASE=/api
+          tags: ${{ steps.meta-frontend.outputs.tags }}
+          labels: ${{ steps.meta-frontend.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Validate Docker Compose configuration
+        working-directory: lab13
+        run: docker compose config -q
+
+  # ─────────────────────────────────────────────────────────────
+  # Stage 4: Container Vulnerability Scan (Trivy)
+  # ─────────────────────────────────────────────────────────────
+  security-scan:
+    name: Trivy Image Security Scan
+    runs-on: ubuntu-latest
+    needs: [docker-build-and-push]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Scan Backend image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:latest
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+      - name: Scan Frontend image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}:latest
+          format: table
+          exit-code: '0'
+          ignore-unfixed: true
+          severity: CRITICAL,HIGH
+
+  # ─────────────────────────────────────────────────────────────
+  # Stage 5: Continuous Deployment (Production)
+  # ─────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to Production Server
+    runs-on: ubuntu-latest
+    needs: [security-scan]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    environment:
+      name: production
+
+    steps:
+      - name: Deploy via SSH & Docker Compose (when configured)
+        if: ${{ secrets.DEPLOY_HOST != '' && secrets.DEPLOY_USER != '' && secrets.DEPLOY_SSH_KEY != '' }}
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.DEPLOY_HOST }}
+          username: ${{ secrets.DEPLOY_USER }}
+          key: ${{ secrets.DEPLOY_SSH_KEY }}
+          script: |
+            cd ~/shopnest/lab13
+            echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+            docker compose pull
+            docker compose up -d --remove-orphans
+            docker image prune -f
+
+      - name: Post-deploy notification
+        if: ${{ secrets.DEPLOY_HOST == '' }}
+        run: |
+          echo "Images published to GHCR:"
+          echo "  - ${{ env.REGISTRY }}/${{ env.BACKEND_IMAGE }}:latest"
+          echo "  - ${{ env.REGISTRY }}/${{ env.FRONTEND_IMAGE }}:latest"
+          echo "Configure DEPLOY_HOST, DEPLOY_USER, and DEPLOY_SSH_KEY secrets to enable automated SSH rollout."
